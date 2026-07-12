@@ -9,6 +9,8 @@
     margin: 0; padding: 0; width: 100%; height: 100%;
     background: #000; overflow: hidden;
     font-family: "Hiragino Mincho ProN", "Yu Mincho", serif;
+    touch-action: none;
+    -webkit-user-select: none; user-select: none;
   }
   #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
 
@@ -342,6 +344,11 @@ const elDepth = document.getElementById("depth");
 const elHint  = document.getElementById("hint");
 const elPause = document.getElementById("paused");
 
+/* タッチ端末では操作ヒントを差し替える */
+if (window.matchMedia("(pointer: coarse)").matches){
+  elHint.textContent = "タップ 再生・停止 ／ 左右スワイプ 名所移動";
+}
+
 let locTimer = null;
 function showLocation(name){
   elLoc.textContent = name;
@@ -372,11 +379,15 @@ addEventListener("mousemove", wakeUI);
 wakeUI();
 
 /* ---------------- 操作 ---------------- */
+function togglePause(){
+  paused = !paused;
+  elPause.style.opacity = paused ? "0.8" : "0";
+  if (paused) document.body.classList.remove("hidecursor");
+}
+
 addEventListener("keydown", (e) => {
   if (e.code === "Space"){
-    paused = !paused;
-    elPause.style.opacity = paused ? "0.8" : "0";
-    if (paused) document.body.classList.remove("hidecursor");
+    togglePause();
     e.preventDefault();
   } else if (e.code === "ArrowRight" || e.code === "KeyN"){
     nextSpot(1);
@@ -391,6 +402,35 @@ addEventListener("dblclick", () => {
   if (document.fullscreenElement) document.exitFullscreen();
   else document.documentElement.requestFullscreen();
 });
+
+/* タッチ操作: タップで再生・停止、左右スワイプで名所を移動 */
+const SWIPE_MIN = 50;   // スワイプと判定する横移動量(px)
+const TAP_MAX   = 12;   // タップと判定する許容移動量(px)
+let touchX = 0, touchY = 0, touchT = 0, touchValid = false;
+
+addEventListener("touchstart", (e) => {
+  touchValid = e.touches.length === 1;
+  if (!touchValid) return;
+  touchX = e.touches[0].clientX;
+  touchY = e.touches[0].clientY;
+  touchT = performance.now();
+}, { passive: true });
+
+addEventListener("touchend", (e) => {
+  /* preventDefault でダブルタップズームと click 合成を抑止する */
+  e.preventDefault();
+  if (!touchValid || e.touches.length > 0) return;
+  touchValid = false;
+  const dx = e.changedTouches[0].clientX - touchX;
+  const dy = e.changedTouches[0].clientY - touchY;
+  const dt = performance.now() - touchT;
+  if (Math.abs(dx) > SWIPE_MIN && Math.abs(dx) > Math.abs(dy) * 1.5 && dt < 600){
+    nextSpot(dx < 0 ? 1 : -1);   // 左に払うと次へ、右に払うと前へ
+  } else if (Math.abs(dx) < TAP_MAX && Math.abs(dy) < TAP_MAX && dt < 350){
+    togglePause();
+  }
+  wakeUI();
+}, { passive: false });
 
 /* ---------------- 描画ループ ---------------- */
 function frame(now){
