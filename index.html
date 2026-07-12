@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>マンデルブロ集合 — 無限の深淵</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #000; overflow: hidden;
+    font-family: "Hiragino Mincho ProN", "Yu Mincho", serif;
+  }
+  #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+
+  .hud {
+    position: fixed; color: rgba(255,255,255,0.85);
+    text-shadow: 0 0 12px rgba(0,0,0,0.9), 0 1px 3px rgba(0,0,0,0.8);
+    pointer-events: none; user-select: none;
+    transition: opacity 1.6s ease;
+  }
+  #title {
+    top: 8%; left: 0; right: 0; text-align: center;
+    font-size: clamp(22px, 4vw, 44px); letter-spacing: 0.45em;
+    font-weight: 300; opacity: 0;
+  }
+  #subtitle {
+    top: calc(8% + clamp(34px, 5.5vw, 62px)); left: 0; right: 0; text-align: center;
+    font-size: clamp(11px, 1.4vw, 15px); letter-spacing: 0.35em;
+    opacity: 0; color: rgba(255,255,255,0.55);
+  }
+  #location {
+    bottom: 7%; left: 0; right: 0; text-align: center;
+    font-size: clamp(14px, 2vw, 22px); letter-spacing: 0.4em;
+    opacity: 0;
+  }
+  #depth {
+    bottom: 24px; right: 28px; text-align: right;
+    font-size: 12px; letter-spacing: 0.15em;
+    font-family: "SF Mono", Menlo, monospace;
+    color: rgba(255,255,255,0.45); opacity: 0;
+    transition: opacity 0.8s ease;
+  }
+  #hint {
+    bottom: 24px; left: 28px;
+    font-size: 11px; letter-spacing: 0.12em;
+    color: rgba(255,255,255,0.35); opacity: 0;
+    transition: opacity 0.8s ease;
+  }
+  #paused {
+    top: 50%; left: 0; right: 0; text-align: center;
+    transform: translateY(-50%);
+    font-size: clamp(16px, 2.2vw, 24px); letter-spacing: 0.6em;
+    opacity: 0; transition: opacity 0.4s ease;
+  }
+  #nogl {
+    display: none; position: fixed; inset: 0;
+    color: #ccc; text-align: center; padding-top: 40vh;
+    font-size: 15px; letter-spacing: 0.1em;
+  }
+  body.hidecursor { cursor: none; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="title"  class="hud">マンデルブロ集合</div>
+<div id="subtitle" class="hud">Z ← Z² + C &nbsp;—&nbsp; 無限の深淵</div>
+<div id="location" class="hud"></div>
+<div id="depth" class="hud"></div>
+<div id="hint" class="hud">Space 一時停止 ／ → 次の景色へ ／ F 全画面</div>
+<div id="paused" class="hud">静止</div>
+<div id="nogl">このブラウザは WebGL2 に対応していません。</div>
+
+<script>
+"use strict";
+
+/* ---------------------------------------------------------------
+   マンデルブロ集合 無限ズーム — 摂動法 (perturbation + rebasing)
+   - 基準軌道を CPU(倍精度)で計算し、テクスチャで GPU に渡す
+   - GPU は各ピクセルの「基準からの差分」だけを単精度で反復する
+     δ' = (2Z + δ)δ + δc 。|z| < |δ| になったら軌道の先頭に再基準化
+   - これで単精度 GPU のまま 10^12 倍まで破綻なく潜れる
+--------------------------------------------------------------- */
+
+const ORBIT_W   = 1024;   // 軌道テクスチャの幅
+const ITER_CAP  = 8200;   // 反復数の上限
+const BAILOUT2  = 4096.0;
+
+const VERT = `#version 300 es
+layout(location=0) in vec2 p;
+void main(){ gl_Position = vec4(p, 0.0, 1.0); }`;
+
+const FRAG = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+
+uniform vec2  uRes;
+uniform vec2  uCApprox;  // 中心の近似値(内部判定用)
+uniform float uScale;    // 1ピクセルあたりの複素平面上の幅
+uniform float uAngle;    // 回転角
+uniform float uPhase;    // 色位相
+uniform float uFade;     // 場面転換フェード
+uniform float uTime;
+uniform int   uMaxIter;
+uniform int   uOrbitLen;
+uniform sampler2D uOrbit;
+uniform vec3  uPalC;
+uniform vec3  uPalD;
+
+out vec4 outColor;
+
+vec2 fetchZ(int m){
+  return texelFetch(uOrbit, ivec2(m & 1023, m >> 10), 0).xy;
+}
+
+vec2 cmul(vec2 a, vec2 b){
+  return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+/* カージオイドと周期2の円の内部判定(浅いズームの高速化用) */
+bool insideBody(vec2 c){
+  float xm = c.x - 0.25;
+  float q = xm * xm + c.y * c.y;
+  if (q * (q + xm) < 0.25 * c.y * c.y) return true;
+  float xp = c.x + 1.0;
+  if (xp * xp + c.y * c.y < 0.0625) return true;
+  return false;
+}
+
+float hash12(vec2 p){
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+void main(){
+  vec2 dc = (gl_FragCoord.xy - 0.5 * uRes) * uScale;
+  float ca = cos(uAngle), sa = sin(uAngle);
+  dc = mat2(ca, -sa, sa, ca) * dc;
+
+  /* 浅いズームでは近似中心で内部を即判定できる(深部では誤差が出るので飛ばす) */
+  bool interior = (uScale > 1e-8) && insideBody(uCApprox + dc);
+
+  float sn = -1.0;   // 滑らかな反復数(負なら内部)
+  if (!interior){
+    vec2 dz = vec2(0.0);
+    vec2 Z  = vec2(0.0);   // = 軌道[0]
+    int  m  = 0;
+    for (int n = 1; n <= 20000; ++n){
+      if (n > uMaxIter) break;
+      dz = cmul(2.0 * Z + dz, dz) + dc;
+      m++;
+      Z = fetchZ(m);
+      vec2 z = Z + dz;
+      float zz = dot(z, z);
+      if (zz > ${BAILOUT2.toFixed(1)}){
+        sn = float(n) - log2(log2(zz)) + 4.0;
+        break;
+      }
+      /* 再基準化: 軌道が尽きたか、z が δ より小さくなったら先頭からやり直す */
+      if (m >= uOrbitLen - 1 || zz < dot(dz, dz)){
+        dz = z; m = 0; Z = vec2(0.0);
+      }
+    }
+    interior = sn < 0.0;
+  }
+
+  vec3 col;
+  if (interior){
+    col = vec3(0.0);
+  } else {
+    float t = sn * 0.017 + uPhase;
+    /* IQ cosine palette */
+    col = 0.5 + 0.5 * cos(6.28318 * (uPalC * t + uPalD));
+    /* 彩度を少し抑えて上品に */
+    float lum = dot(col, vec3(0.299, 0.587, 0.114));
+    col = mix(vec3(lum), col, 0.84);
+    /* 境界付近(高反復)をほのかに輝かせる */
+    float glow = sn / float(uMaxIter);
+    col += vec3(0.10, 0.08, 0.12) * smoothstep(0.55, 1.0, glow);
+    /* 集合のすぐ外を締める */
+    col *= 0.35 + 0.65 * smoothstep(0.0, 3.0, sn);
+  }
+
+  /* ビネット */
+  vec2 uv = gl_FragCoord.xy / uRes - 0.5;
+  uv.x *= uRes.x / uRes.y;
+  col *= 1.0 - 0.32 * pow(length(uv) * 1.05, 2.4);
+
+  /* 場面転換フェード + ディザ */
+  col *= uFade;
+  col += (hash12(gl_FragCoord.xy + uTime) - 0.5) / 255.0;
+
+  outColor = vec4(col, 1.0);
+}`;
+
+/* ---------------- 名所リスト ---------------- */
+/* maxZoom は座標の有効桁数(倍精度に載る精度)から、
+   iterNeed は中心点の発散までの反復数(+余裕)から決めている */
+const SPOTS = [
+  { name: "海馬の谷",     x: -0.743643887037158704752191506114774, y:  0.131825904205311970493132056385139,
+    maxZoom: 3e12, iterNeed: 8200, pc: [1.0, 1.0, 1.0], pd: [0.00, 0.10, 0.20] },
+  { name: "象の谷",       x:  0.2549870375144766, y: -0.0005679790528465,
+    maxZoom: 1e11, iterNeed: 1900, pc: [1.0, 0.7, 0.4], pd: [0.00, 0.15, 0.20] },
+  { name: "四重の螺旋",   x: -0.7746806106269039, y: -0.1374168856037867,
+    maxZoom: 1e11, iterNeed: 3200, pc: [1.0, 1.0, 1.0], pd: [0.30, 0.20, 0.20] },
+  { name: "花の座標",     x:  0.281717921930775, y:  0.5771052841488505,
+    maxZoom: 3e10, iterNeed: 3200, pc: [1.0, 1.0, 0.5], pd: [0.80, 0.90, 0.30] },
+  { name: "針の先の小宇宙", x: -1.7433419053321, y:  0.0000907687489,
+    maxZoom: 1e9,  iterNeed: 3200, pc: [2.0, 1.0, 0.0], pd: [0.50, 0.20, 0.25] },
+  { name: "稲妻の峠",     x: -0.16070135, y:  1.0375665,
+    maxZoom: 1e5,  iterNeed: 1200, pc: [1.0, 1.0, 1.0], pd: [0.00, 0.33, 0.67] },
+];
+
+/* ---------------- WebGL 初期化 ---------------- */
+const canvas = document.getElementById("view");
+const gl = canvas.getContext("webgl2", { antialias: false, alpha: false,
+                                         powerPreference: "high-performance" });
+if (!gl){
+  document.getElementById("nogl").style.display = "block";
+  throw new Error("WebGL2 unavailable");
+}
+
+function compile(type, src){
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+    throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, compile(gl.VERTEX_SHADER, VERT));
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FRAG));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS))
+  throw new Error(gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+const U = {};
+for (const name of ["uRes","uCApprox","uScale","uAngle","uPhase","uFade",
+                    "uTime","uMaxIter","uOrbitLen","uOrbit","uPalC","uPalD"])
+  U[name] = gl.getUniformLocation(prog, name);
+
+/* ---------------- 基準軌道 ---------------- */
+const orbitTex = gl.createTexture();
+gl.activeTexture(gl.TEXTURE0);
+gl.bindTexture(gl.TEXTURE_2D, orbitTex);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+gl.uniform1i(U.uOrbit, 0);
+
+/* 中心点の軌道 Z_{n+1} = Z_n² + C を倍精度で計算する。
+   軌道はズーム倍率に依らないので、1つの名所につき1回でよい。 */
+function computeOrbit(cx, cy){
+  const maxLen = ITER_CAP + 2;
+  const arr = new Float64Array(maxLen * 2);
+  let x = 0, y = 0, n = 0;
+  for (; n < maxLen; n++){
+    arr[2*n] = x; arr[2*n + 1] = y;
+    const x2 = x * x, y2 = y * y;
+    if (x2 + y2 > BAILOUT2){ n++; break; }   // 発散点も1つ含めて格納する
+    const nx = x2 - y2 + cx;
+    y = 2 * x * y + cy;
+    x = nx;
+  }
+  const rows = Math.ceil(n / ORBIT_W);
+  const data = new Float32Array(ORBIT_W * rows * 2);
+  data.set(arr.subarray(0, n * 2));   // 要素ごとに float64 → float32 変換される
+  return { data, len: n, rows };
+}
+
+function uploadOrbit(spot){
+  if (!spot.orbit) spot.orbit = computeOrbit(spot.x, spot.y);
+  const o = spot.orbit;
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, ORBIT_W, o.rows, 0,
+                gl.RG, gl.FLOAT, o.data);
+  gl.uniform1i(U.uOrbitLen, o.len);
+  gl.uniform2f(U.uCApprox, Math.fround(spot.x), Math.fround(spot.y));
+  gl.uniform3fv(U.uPalC, spot.pc);
+  gl.uniform3fv(U.uPalD, spot.pd);
+}
+
+/* ---------------- 演出パラメータ ---------------- */
+const ZOOM0        = 0.35;              // 開始倍率(全体が見える)
+const DECADE_SEC   = 6.5;               // 10倍潜るのにかける秒数
+const K            = Math.LN10 / DECADE_SEC;
+const FADE_SEC     = 2.8;               // 場面転換フェード
+const ROT_SPEED    = 0.028;             // rad/s のゆるやかな回転
+const BASE_HEIGHT  = 2.6;               // zoom=1 のときの画面の高さ(複素平面)
+
+let spotIdx   = 0;
+let spot      = SPOTS[0];
+let diveT     = 0;        // この潜行の経過秒
+let globalT   = 0;        // 通算秒(色ドリフト用)
+let paused    = false;
+let lastTime  = 0;
+
+/* 解像度の自動調整 */
+let renderScale = 1.0;
+let frameCost = 16;
+let frameCount = 0;
+const DPR_CAP = Math.min(window.devicePixelRatio || 1, 2);
+
+function resize(){
+  const w = Math.max(1, Math.round(innerWidth  * DPR_CAP * renderScale));
+  const h = Math.max(1, Math.round(innerHeight * DPR_CAP * renderScale));
+  if (canvas.width !== w || canvas.height !== h){
+    canvas.width = w; canvas.height = h;
+    gl.viewport(0, 0, w, h);
+  }
+}
+addEventListener("resize", resize);
+resize();
+uploadOrbit(spot);
+
+function diveDuration(){
+  return Math.log(spot.maxZoom / ZOOM0) / K;
+}
+
+function nextSpot(step = 1){
+  spotIdx = (spotIdx + step + SPOTS.length) % SPOTS.length;
+  spot = SPOTS[spotIdx];
+  diveT = 0;
+  uploadOrbit(spot);
+  showLocation(spot.name);
+}
+
+/* ---------------- HUD ---------------- */
+const elTitle = document.getElementById("title");
+const elSub   = document.getElementById("subtitle");
+const elLoc   = document.getElementById("location");
+const elDepth = document.getElementById("depth");
+const elHint  = document.getElementById("hint");
+const elPause = document.getElementById("paused");
+
+let locTimer = null;
+function showLocation(name){
+  elLoc.textContent = name;
+  elLoc.style.opacity = "0.9";
+  clearTimeout(locTimer);
+  locTimer = setTimeout(() => { elLoc.style.opacity = "0"; }, 6000);
+}
+
+/* タイトルは冒頭だけ */
+setTimeout(() => { elTitle.style.opacity = "1"; elSub.style.opacity = "1"; }, 600);
+setTimeout(() => { elTitle.style.opacity = "0"; elSub.style.opacity = "0"; }, 7000);
+setTimeout(() => showLocation(spot.name), 2000);
+
+/* マウスを動かした時だけ情報を出す */
+let uiTimer = null;
+function wakeUI(){
+  elDepth.style.opacity = "1";
+  elHint.style.opacity  = "1";
+  document.body.classList.remove("hidecursor");
+  clearTimeout(uiTimer);
+  uiTimer = setTimeout(() => {
+    elDepth.style.opacity = "0";
+    elHint.style.opacity  = "0";
+    if (!paused) document.body.classList.add("hidecursor");
+  }, 2500);
+}
+addEventListener("mousemove", wakeUI);
+wakeUI();
+
+/* ---------------- 操作 ---------------- */
+addEventListener("keydown", (e) => {
+  if (e.code === "Space"){
+    paused = !paused;
+    elPause.style.opacity = paused ? "0.8" : "0";
+    if (paused) document.body.classList.remove("hidecursor");
+    e.preventDefault();
+  } else if (e.code === "ArrowRight" || e.code === "KeyN"){
+    nextSpot(1);
+  } else if (e.code === "ArrowLeft"){
+    nextSpot(-1);
+  } else if (e.code === "KeyF"){
+    if (document.fullscreenElement) document.exitFullscreen();
+    else document.documentElement.requestFullscreen();
+  }
+});
+addEventListener("dblclick", () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen();
+});
+
+/* ---------------- 描画ループ ---------------- */
+function frame(now){
+  requestAnimationFrame(frame);
+  now *= 0.001;
+  const dt = Math.min(now - lastTime, 0.1) || 0.016;
+  lastTime = now;
+
+  if (!paused){
+    diveT   += dt;
+    globalT += dt;
+  }
+
+  /* 潜行の進行とフェード */
+  const T = diveDuration();
+  const zoom = ZOOM0 * Math.exp(K * Math.min(diveT, T));
+  const fadeIn  = smooth01(diveT / FADE_SEC);
+  const fadeOut = smooth01((T - diveT) / FADE_SEC);
+  const fade = Math.min(fadeIn, fadeOut);
+
+  if (diveT >= T) nextSpot(1);
+
+  /* 解像度の自動調整(重いGPUでも滑らかに) */
+  frameCost = frameCost * 0.94 + dt * 1000 * 0.06;
+  if (!paused && ++frameCount >= 45){
+    frameCount = 0;
+    if (frameCost > 34 && renderScale > 0.5){ renderScale -= 0.125; resize(); }
+    else if (frameCost < 15 && renderScale < 1.0){ renderScale += 0.125; resize(); }
+  }
+
+  const scale = BASE_HEIGHT / (zoom * canvas.height);
+  const depth10 = Math.log10(zoom);
+  /* 潜行の進み具合に応じて、必要反復数まで滑らかに増やす */
+  const prog = Math.min(diveT / T, 1);
+  const maxIter = Math.min(
+    Math.round(250 + (spot.iterNeed - 250) * Math.pow(prog, 1.35)), ITER_CAP);
+
+  gl.uniform2f(U.uRes, canvas.width, canvas.height);
+  gl.uniform1f(U.uScale, scale);
+  gl.uniform1f(U.uAngle, globalT * ROT_SPEED);
+  gl.uniform1f(U.uPhase, 0.03 * globalT + 0.11 * Math.max(depth10, 0) + spotIdx * 0.37);
+  gl.uniform1f(U.uFade, fade);
+  gl.uniform1f(U.uTime, now % 1000);
+  gl.uniform1i(U.uMaxIter, maxIter);
+
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  /* HUD */
+  elDepth.textContent =
+    `${spot.name}　×10^${Math.max(depth10, 0).toFixed(1)}　${maxIter} iter`;
+}
+
+function smooth01(t){
+  t = Math.min(Math.max(t, 0), 1);
+  return t * t * (3 - 2 * t);
+}
+
+requestAnimationFrame((t) => { lastTime = t * 0.001; requestAnimationFrame(frame); });
+
+/* デバッグ・検証用: 任意の深度(10のべき)へジャンプ */
+window.__mandel = {
+  setDepth(d){ diveT = (d - Math.log10(ZOOM0)) * DECADE_SEC; },
+  info(){
+    return { spot: spot.name, diveT: +diveT.toFixed(1),
+             depth10: +(Math.log10(ZOOM0) + diveT / DECADE_SEC).toFixed(2),
+             frameMs: +frameCost.toFixed(1), renderScale };
+  },
+};
+</script>
+</body>
+</html>
